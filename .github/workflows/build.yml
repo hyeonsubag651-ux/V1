@@ -32,7 +32,10 @@ jobs:
           cat > AndroidManifest.xml <<'__END__'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
             <uses-permission android:name="android.permission.INTERNET"/>
-            <application android:label="MyBot" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+            <application android:requestLegacyExternalStorage="true" android:name=".App" android:label="MyBot" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
               <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
                 <intent-filter>
                   <action android:name="android.intent.action.MAIN"/>
@@ -47,6 +50,32 @@ jobs:
               </service>
             </application>
           </manifest>
+          __END__
+          cat > src/App.java <<'__END__'
+          package com.my.bot;
+
+          import android.app.Application;
+          import android.util.Log;
+          import java.io.File;
+          import java.io.PrintWriter;
+          import java.util.concurrent.ThreadFactory;
+
+          public class App extends Application {
+              static final ThreadFactory BIG = r -> new Thread(null, r, "js", 16L << 20);
+
+              static File crashFile(android.content.Context c) { return new File(c.getFilesDir(), "crash.txt"); }
+
+              @Override
+              public void onCreate() {
+                  super.onCreate();
+                  Thread.UncaughtExceptionHandler old = Thread.getDefaultUncaughtExceptionHandler();
+                  Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+                      try (PrintWriter w = new PrintWriter(crashFile(this))) { w.print(Log.getStackTraceString(e)); }
+                      catch (Exception ignored) { }
+                      if (old != null) old.uncaughtException(t, e);
+                  });
+              }
+          }
           __END__
           cat > src/Bot.java <<'__END__'
           package com.my.bot;
@@ -116,7 +145,7 @@ jobs:
 
               static void save(Context c, String name, String code) {
                   try { Files.write(file(c, name).toPath(), code.getBytes(StandardCharsets.UTF_8)); }
-                  catch (IOException e) { log("저장 실패: " + e.getMessage()); }
+                  catch (IOException e) { log("저장 실패: " + e.toString()); }
               }
 
               static boolean isOn(Context c, String name) {
@@ -165,12 +194,13 @@ jobs:
                       cx.evaluateString(s, Prelude.JS + "\nfunction setTimeout(f, ms) { return Timers.setTimeout(f, ms || 0); }"
                           + "\nfunction setInterval(f, ms) { return Timers.setInterval(f, ms || 0); }"
                           + "\nfunction clearTimeout(id) { Timers.clear(id); }\nvar clearInterval = clearTimeout;", "prelude", 1, null);
-                      cx.evaluateString(s, load(c, name), name + ".js", 1, null);
+                      String source = load(c, name).replaceAll("(?i)(sdcard/|emulated/0/|[\"'])msgbot(?![A-Za-z0-9_])", "$1MyBot");
+                      cx.evaluateString(s, source, name + ".js", 1, null);
                       SCOPES.put(name, s);
                       log("[" + name + "] 컴파일 성공");
                       return true;
-                  } catch (Exception e) {
-                      lastError = "[" + name + "] 컴파일 오류: " + e.getMessage();
+                  } catch (Throwable e) {
+                      lastError = "[" + name + "] 컴파일 오류: " + e.toString();
                       log(lastError);
                       return false;
                   } finally { org.mozilla.javascript.Context.exit(); }
@@ -180,7 +210,7 @@ jobs:
                   if (!SCOPES.containsValue(scope)) return;
                   org.mozilla.javascript.Context cx = enter();
                   try { f.call(cx, scope, scope, new Object[0]); }
-                  catch (Exception e) { log("타이머 오류: " + e.getMessage()); }
+                  catch (Throwable e) { log("타이머 오류: " + e.toString()); }
                   finally { org.mozilla.javascript.Context.exit(); }
               }
 
@@ -193,8 +223,8 @@ jobs:
                       if (!(f instanceof Function)) { log("response 함수가 없어요"); return; }
                       ((Function) f).call(cx, scope, scope,
                           new Object[]{room, msg, sender, group, new Replier(room, out), new Apis.ImageDb(photo), pkg});
-                  } catch (Exception e) {
-                      lastError = "[" + name + "] 실행 오류: " + e.getMessage();
+                  } catch (Throwable e) {
+                      lastError = "[" + name + "] 실행 오류: " + e.toString();
                       log(lastError);
                   } finally { org.mozilla.javascript.Context.exit(); }
               }
@@ -225,7 +255,7 @@ jobs:
               }
 
               public static class Timers {
-                  private static ScheduledExecutorService pool = Executors.newSingleThreadScheduledExecutor();
+                  private static ScheduledExecutorService pool = Executors.newSingleThreadScheduledExecutor(App.BIG);
                   private final ConcurrentHashMap<Integer, Future<?>> TASKS = new ConcurrentHashMap<>();
                   private int next = 1;
                   volatile org.mozilla.javascript.ScriptableObject scope;
@@ -315,8 +345,9 @@ jobs:
 
               public static class FileStreamApi {
                   private File f(String path) {
-                      File base = ctx.getExternalFilesDir(null);
-                      return new File(base, path);
+                      if (path.startsWith("sdcard/")) path = "/" + path;
+                      return path.startsWith("/") ? new File(path)
+                          : new File(android.os.Environment.getExternalStorageDirectory(), path);
                   }
                   public String read(String path) {
                       try { return new String(Files.readAllBytes(f(path).toPath()), StandardCharsets.UTF_8); }
@@ -339,10 +370,11 @@ jobs:
 
               public static class DataBaseApi {
                   private final FileStreamApi fs = new FileStreamApi();
-                  public String getDataBase(String name) { return fs.read("db/" + name); }
-                  public String setDataBase(String name, String data) { return fs.write("db/" + name, data); }
-                  public String appendDataBase(String name, String data) { return fs.append("db/" + name, data); }
-                  public boolean removeDataBase(String name) { return fs.remove("db/" + name); }
+                  private String dir() { return ctx.getExternalFilesDir(null).getAbsolutePath() + "/db/"; }
+                  public String getDataBase(String name) { return fs.read(dir() + name); }
+                  public String setDataBase(String name, String data) { return fs.write(dir() + name, data); }
+                  public String appendDataBase(String name, String data) { return fs.append(dir() + name, data); }
+                  public boolean removeDataBase(String name) { return fs.remove(dir() + name); }
               }
 
               public static class ApiObj {
@@ -404,7 +436,7 @@ jobs:
           import java.util.concurrent.*;
 
           public class BotService extends NotificationListenerService {
-              private final ExecutorService worker = Executors.newSingleThreadExecutor();
+              private final ExecutorService worker = Executors.newSingleThreadExecutor(App.BIG);
               private final Map<String, Notification.Action> rooms = new ConcurrentHashMap<>();
 
               @Override
@@ -533,10 +565,43 @@ jobs:
                   fp.setMargins(0, 0, dp(18), dp(24));
                   frame.addView(add, fp);
                   setContentView(frame);
+                  File crash = App.crashFile(this);
+                  if (crash.exists()) {
+                      try {
+                          String why = new String(java.nio.file.Files.readAllBytes(crash.toPath()), StandardCharsets.UTF_8);
+                          if (why.length() > 3000) why = why.substring(0, 3000);
+                          TextView t = text(why, 12);
+                          t.setTextIsSelectable(true);
+                          ScrollView sv = new ScrollView(this);
+                          sv.addView(t);
+                          new AlertDialog.Builder(this).setTitle("지난번에 앱이 튕긴 원인").setView(sv)
+                              .setPositiveButton("닫기", null).show();
+                      } catch (IOException ignored) { }
+                      crash.delete();
+                  }
               }
 
               @Override
-              protected void onResume() { super.onResume(); render(); }
+              protected void onResume() { super.onResume(); render(); askStorage(); }
+
+              private AlertDialog storageDialog;
+
+              private void askStorage() {
+                  boolean modern = android.os.Build.VERSION.SDK_INT >= 30;
+                  boolean ok = modern ? android.os.Environment.isExternalStorageManager()
+                      : checkSelfPermission("android.permission.WRITE_EXTERNAL_STORAGE") == 0;
+                  if (storageDialog != null) storageDialog.dismiss();
+                  if (ok) return;
+                  storageDialog = new AlertDialog.Builder(this)
+                      .setTitle("모든 파일 접근 허용")
+                      .setMessage("봇이 /sdcard 파일을 읽고 쓰려면 권한이 필요해요.")
+                      .setPositiveButton("허용하러 가기", (d, w) -> {
+                          if (modern) startActivity(new Intent("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION",
+                              Uri.parse("package:" + getPackageName())));
+                          else requestPermissions(new String[]{"android.permission.WRITE_EXTERNAL_STORAGE"}, 2);
+                      })
+                      .setNegativeButton("나중에", null).show();
+              }
 
               private void render() {
                   cards.removeAllViews();
@@ -584,7 +649,7 @@ jobs:
               }
 
               private void compile(String name) {
-                  new Thread(() -> {
+                  App.BIG.newThread(() -> {
                       boolean ok = Bot.compile(this, name);
                       runOnUiThread(() -> {
                           Toast.makeText(this, ok ? "컴파일 성공" : Bot.lastError, Toast.LENGTH_LONG).show();
@@ -720,7 +785,7 @@ jobs:
                   top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
                   button(top, "저장·컴파일", () -> {
                       save();
-                      new Thread(() -> {
+                      App.BIG.newThread(() -> {
                           boolean ok = Bot.compile(this, name);
                           runOnUiThread(() -> Toast.makeText(this, ok ? "컴파일 성공" : Bot.lastError, Toast.LENGTH_LONG).show());
                       }).start();
@@ -782,7 +847,7 @@ jobs:
 
           public class DebugActivity extends Activity {
               private static final List<String[]> HISTORY = new ArrayList<>(); // {보낸이, 내용}
-              private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+              private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(App.BIG);
               private static DebugActivity screen;
               private LinearLayout list;
               private ScrollView scroll;
