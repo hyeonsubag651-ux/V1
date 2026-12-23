@@ -27,7 +27,7 @@ jobs:
               compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
               lint { abortOnError false; checkReleaseBuilds false }
           }
-          dependencies { implementation 'org.mozilla:rhino:1.7.14'; implementation 'org.jsoup:jsoup:1.17.2' }
+          dependencies { implementation 'org.mozilla:rhino:1.7.13'; implementation 'org.jsoup:jsoup:1.17.2' }
           __END__
           cat > AndroidManifest.xml <<'__END__'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
