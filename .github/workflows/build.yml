@@ -1,0 +1,730 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: write sources
+        run: |
+          mkdir -p src
+          cat > settings.gradle <<'__END__'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "MyBot"
+          __END__
+          cat > build.gradle <<'__END__'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.my.bot'
+              compileSdk 34
+              defaultConfig { applicationId 'com.my.bot'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              sourceSets { main { manifest.srcFile 'AndroidManifest.xml'; java.srcDirs = ['src'] } }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+              lint { abortOnError false; checkReleaseBuilds false }
+          }
+          dependencies { implementation 'org.mozilla:rhino:1.7.14'; implementation 'org.jsoup:jsoup:1.17.2' }
+          __END__
+          cat > AndroidManifest.xml <<'__END__'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <application android:label="MyBot" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".DebugActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
+              <service android:name=".BotService" android:exported="true"
+                  android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+              </service>
+            </application>
+          </manifest>
+          __END__
+          cat > src/Bot.java <<'__END__'
+          package com.my.bot;
+
+          import android.content.Context;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.Files;
+          import java.util.*;
+          import org.mozilla.javascript.Function;
+          import org.mozilla.javascript.ScriptableObject;
+
+          public class Bot {
+              public interface Sender { void send(String room, String text); default boolean can(String room) { return false; } }
+              static volatile Sender sender, debug;
+              static volatile String lastError;
+
+              public static class Replier {
+                  private final String room; private final Sender out;
+                  Replier(String room, Sender out) { this.room = room; this.out = out; }
+                  public void reply(String text) { out.send(room, text); }
+                  public void reply(String r, String text) { out.send(r, text); }
+              }
+
+              public static class Logger {
+                  public void d(Object o) { log("D " + o); }
+                  public void i(Object o) { log("I " + o); }
+                  public void e(Object o) { log("E " + o); }
+              }
+
+              static final StringBuilder LOG = new StringBuilder();
+
+              static synchronized void log(String s) {
+                  LOG.insert(0, s + "\n");
+                  if (LOG.length() > 4000) LOG.setLength(4000);
+              }
+
+              private static final Map<String, ScriptableObject> SCOPES = new HashMap<>();
+              private static final Map<String, Extras.Timers> TIMERS = new HashMap<>();
+              private static final String DEFAULT = "function response(room, msg, sender, isGroupChat, replier) {\n  if (msg == \"핑\") replier.reply(\"퐁!\");\n}\n";
+
+              static File file(Context c, String name) {
+                  File dir = new File(c.getFilesDir(), "bots");
+                  dir.mkdirs();
+                  return new File(dir, name + ".js");
+              }
+
+              static synchronized List<String> names(Context c) {
+                  List<String> out = new ArrayList<>();
+                  String[] files = file(c, "x").getParentFile().list();
+                  if (files != null) for (String f : files)
+                      if (f.endsWith(".js")) out.add(f.substring(0, f.length() - 3));
+                  if (out.isEmpty()) {
+                      File old = new File(c.getFilesDir(), "bot.js");
+                      if (!old.renameTo(file(c, "기본"))) save(c, "기본", DEFAULT);
+                      out.add("기본");
+                  }
+                  Collections.sort(out);
+                  return out;
+              }
+
+              static String load(Context c, String name) {
+                  try { return new String(Files.readAllBytes(file(c, name).toPath()), StandardCharsets.UTF_8); }
+                  catch (IOException e) { return DEFAULT; }
+              }
+
+              static void save(Context c, String name, String code) {
+                  try { Files.write(file(c, name).toPath(), code.getBytes(StandardCharsets.UTF_8)); }
+                  catch (IOException e) { log("저장 실패: " + e.getMessage()); }
+              }
+
+              static boolean isOn(Context c, String name) {
+                  return c.getSharedPreferences("bot", 0).getBoolean("bot_" + name, true);
+              }
+
+              static void setOn(Context c, String name, boolean on) {
+                  c.getSharedPreferences("bot", 0).edit().putBoolean("bot_" + name, on).apply();
+              }
+
+              private static void unload(String name) {
+                  SCOPES.remove(name);
+                  Extras.Timers t = TIMERS.remove(name);
+                  if (t != null) t.clearAll();
+              }
+
+              static synchronized void delete(Context c, String name) {
+                  unload(name);
+                  file(c, name).delete();
+                  c.getSharedPreferences("bot", 0).edit().remove("bot_" + name).apply();
+              }
+
+              private static org.mozilla.javascript.Context enter() {
+                  org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.enter();
+                  cx.setOptimizationLevel(-1);
+                  cx.setLanguageVersion(org.mozilla.javascript.Context.VERSION_ES6);
+                  return cx;
+              }
+
+              static synchronized boolean compile(Context c, String name) {
+                  org.mozilla.javascript.Context cx = enter();
+                  try {
+                      unload(name);
+                      Extras.Timers timers = new Extras.Timers();
+                      Apis.ctx = c.getApplicationContext();
+                      cx.setApplicationClassLoader(Bot.class.getClassLoader());
+                      ScriptableObject s = new org.mozilla.javascript.ImporterTopLevel(cx);
+                      Object[][] apis = {{"FileStream", new Apis.FileStreamApi()}, {"DataBase", new Apis.DataBaseApi()},
+                          {"Api", new Apis.ApiObj(name)}, {"Utils", new Apis.UtilsApi()}, {"Device", new Apis.DeviceApi()},
+                          {"Security", new Extras.SecurityApi()}, {"Timers", timers}};
+                      for (Object[] a : apis)
+                          ScriptableObject.putProperty(s, (String) a[0], org.mozilla.javascript.Context.javaToJS(a[1], s));
+                      ScriptableObject.putProperty(s, "Log", org.mozilla.javascript.Context.javaToJS(new Logger(), s));
+                      timers.scope = s;
+                      TIMERS.put(name, timers);
+                      cx.evaluateString(s, Prelude.JS + "\nfunction setTimeout(f, ms) { return Timers.setTimeout(f, ms || 0); }"
+                          + "\nfunction setInterval(f, ms) { return Timers.setInterval(f, ms || 0); }"
+                          + "\nfunction clearTimeout(id) { Timers.clear(id); }\nvar clearInterval = clearTimeout;", "prelude", 1, null);
+                      cx.evaluateString(s, load(c, name), name + ".js", 1, null);
+                      SCOPES.put(name, s);
+                      log("[" + name + "] 컴파일 성공");
+                      return true;
+                  } catch (Exception e) {
+                      lastError = "[" + name + "] 컴파일 오류: " + e.getMessage();
+                      log(lastError);
+                      return false;
+                  } finally { org.mozilla.javascript.Context.exit(); }
+              }
+
+              static synchronized void call(ScriptableObject scope, Function f) {
+                  if (!SCOPES.containsValue(scope)) return;
+                  org.mozilla.javascript.Context cx = enter();
+                  try { f.call(cx, scope, scope, new Object[0]); }
+                  catch (Exception e) { log("타이머 오류: " + e.getMessage()); }
+                  finally { org.mozilla.javascript.Context.exit(); }
+              }
+
+              static synchronized void run(Context c, String name, String room, String msg, String sender, boolean group, Sender out, String pkg, String photo) {
+                  if (!SCOPES.containsKey(name) && !compile(c, name)) return;
+                  ScriptableObject scope = SCOPES.get(name);
+                  org.mozilla.javascript.Context cx = enter();
+                  try {
+                      Object f = scope.get("__dispatch", scope);
+                      if (!(f instanceof Function)) { log("response 함수가 없어요"); return; }
+                      ((Function) f).call(cx, scope, scope,
+                          new Object[]{room, msg, sender, group, new Replier(room, out), new Apis.ImageDb(photo), pkg});
+                  } catch (Exception e) {
+                      lastError = "[" + name + "] 실행 오류: " + e.getMessage();
+                      log(lastError);
+                  } finally { org.mozilla.javascript.Context.exit(); }
+              }
+          }
+          __END__
+          cat > src/Extras.java <<'__END__'
+          package com.my.bot;
+
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.concurrent.*;
+          import org.mozilla.javascript.Function;
+
+          public class Extras {
+              public static class SecurityApi {
+                  public String base64Encode(String s) {
+                      return android.util.Base64.encodeToString(s.getBytes(StandardCharsets.UTF_8), android.util.Base64.NO_WRAP);
+                  }
+                  public String base64Decode(String s) {
+                      return new String(android.util.Base64.decode(s, android.util.Base64.DEFAULT), StandardCharsets.UTF_8);
+                  }
+                  public String sha256(String s) throws Exception {
+                      StringBuilder b = new StringBuilder();
+                      for (byte x : MessageDigest.getInstance("SHA-256").digest(s.getBytes(StandardCharsets.UTF_8)))
+                          b.append(String.format("%02x", x & 255));
+                      return b.toString();
+                  }
+              }
+
+              public static class Timers {
+                  private static ScheduledExecutorService pool = Executors.newSingleThreadScheduledExecutor();
+                  private final ConcurrentHashMap<Integer, Future<?>> TASKS = new ConcurrentHashMap<>();
+                  private int next = 1;
+                  volatile org.mozilla.javascript.ScriptableObject scope;
+
+                  public synchronized int setTimeout(Function f, double ms) {
+                      int id = next++;
+                      TASKS.put(id, pool.schedule(() -> Bot.call(scope, f), (long) ms, TimeUnit.MILLISECONDS));
+                      return id;
+                  }
+                  public synchronized int setInterval(Function f, double ms) {
+                      int id = next++;
+                      long d = Math.max(1000, (long) ms);
+                      TASKS.put(id, pool.scheduleWithFixedDelay(() -> Bot.call(scope, f), d, d, TimeUnit.MILLISECONDS));
+                      return id;
+                  }
+                  public void clear(int id) {
+                      Future<?> t = TASKS.remove(id);
+                      if (t != null) t.cancel(false);
+                  }
+                  synchronized void clearAll() {
+                      for (Future<?> t : TASKS.values()) t.cancel(false);
+                      TASKS.clear();
+                  }
+              }
+          }
+          __END__
+          cat > src/Prelude.java <<'__END__'
+          package com.my.bot;
+
+          class Prelude {
+              static final String JS = String.join("\n",
+                  "var Event = { MESSAGE: 'message', COMMAND: 'command' };",
+                  "var BotManager = (function () {",
+                  "  var listeners = {}, prefix = '/';",
+                  "  var bot = {",
+                  "    addListener: function (e, f) { (listeners[e] = listeners[e] || []).push(f); },",
+                  "    on: function (e, f) { this.addListener(e, f); },",
+                  "    setCommandPrefix: function (p) { prefix = String(p); },",
+                  "    send: function (room, text) { return Api.replyRoom(room, String(text)); },",
+                  "    canReply: function (room) { return Api.canReply(room); }",
+                  "  };",
+                  "  function fire(e, m) { (listeners[e] || []).forEach(function (f) { f(m); }); }",
+                  "  return {",
+                  "    getCurrentBot: function () { return bot; },",
+                  "    emit: function (m) {",
+                  "      fire('message', m);",
+                  "      var c = String(m.content);",
+                  "      if (c.indexOf(prefix) === 0 && c.length > prefix.length) {",
+                  "        var parts = c.slice(prefix.length).trim().split(/\\s+/);",
+                  "        m.command = parts.shift();",
+                  "        m.args = parts;",
+                  "        fire('command', m);",
+                  "      }",
+                  "    }",
+                  "  };",
+                  "})();",
+                  "var console = {",
+                  "  log: function (x) { Log.d(x); }, info: function (x) { Log.i(x); }, error: function (x) { Log.e(x); }",
+                  "};",
+                  "function __dispatch(room, content, sender, group, replier, db, pkg) {",
+                  "  if (typeof response === 'function') response(room, content, sender, group, replier, db, pkg);",
+                  "  BotManager.emit({",
+                  "    room: room, content: content, isGroupChat: group, packageName: pkg,",
+                  "    author: { name: sender, avatar: { getBase64: function () { return db.getProfileBase64(); } } },",
+                  "    reply: function (t) { replier.reply(String(t)); }",
+                  "  });",
+                  "}");
+          }
+          __END__
+          cat > src/Apis.java <<'__END__'
+          package com.my.bot;
+
+          import android.content.Context;
+          import android.os.BatteryManager;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.widget.Toast;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.nio.file.*;
+          import org.jsoup.Jsoup;
+          import org.jsoup.nodes.Document;
+
+          public class Apis {
+              static Context ctx;
+
+              public static class FileStreamApi {
+                  private File f(String path) {
+                      File base = ctx.getExternalFilesDir(null);
+                      return new File(base, path);
+                  }
+                  public String read(String path) {
+                      try { return new String(Files.readAllBytes(f(path).toPath()), StandardCharsets.UTF_8); }
+                      catch (IOException e) { return null; }
+                  }
+                  public String write(String path, String data) {
+                      try {
+                          File file = f(path);
+                          file.getParentFile().mkdirs();
+                          Files.write(file.toPath(), data.getBytes(StandardCharsets.UTF_8));
+                          return data;
+                      } catch (IOException e) { Bot.log("파일 저장 실패: " + e.getMessage()); return null; }
+                  }
+                  public String append(String path, String data) {
+                      String old = read(path);
+                      return write(path, (old == null ? "" : old) + data);
+                  }
+                  public boolean remove(String path) { return f(path).delete(); }
+              }
+
+              public static class DataBaseApi {
+                  private final FileStreamApi fs = new FileStreamApi();
+                  public String getDataBase(String name) { return fs.read("db/" + name); }
+                  public String setDataBase(String name, String data) { return fs.write("db/" + name, data); }
+                  public String appendDataBase(String name, String data) { return fs.append("db/" + name, data); }
+                  public boolean removeDataBase(String name) { return fs.remove("db/" + name); }
+              }
+
+              public static class ApiObj {
+                  private final String name;
+                  ApiObj(String name) { this.name = name; }
+                  public Context getContext() { return ctx; }
+                  public boolean canReply(String room) { return Bot.sender != null && Bot.sender.can(room); }
+                  public boolean replyRoom(String room, String text) {
+                      if (Bot.debug != null) { Bot.debug.send(room, text); return true; }
+                      if (!canReply(room)) return false;
+                      Bot.sender.send(room, text);
+                      return true;
+                  }
+                  public boolean reload() { return Bot.compile(ctx, name); }
+                  public boolean isOn() { return ctx.getSharedPreferences("bot", 0).getBoolean("on", false) && Bot.isOn(ctx, name); }
+                  public void off() { Bot.setOn(ctx, name, false); }
+                  public void showToast(String text) {
+                      new Handler(Looper.getMainLooper()).post(() -> Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show());
+                  }
+              }
+
+              public static class UtilsApi {
+                  public Document parse(String url) throws IOException {
+                      return Jsoup.connect(url).ignoreContentType(true).get();
+                  }
+                  public String getWebText(String url) throws IOException {
+                      return Jsoup.connect(url).ignoreContentType(true).execute().body();
+                  }
+              }
+
+              public static class DeviceApi {
+                  public int getBatteryLevel() {
+                      return ctx.getSystemService(BatteryManager.class).getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY);
+                  }
+                  public boolean isCharging() { return ctx.getSystemService(BatteryManager.class).isCharging(); }
+                  public String getPhoneModel() { return Build.MODEL; }
+                  public int getAndroidVersionCode() { return Build.VERSION.SDK_INT; }
+              }
+
+              public static class ImageDb {
+                  private final String base64;
+                  ImageDb(String base64) { this.base64 = base64; }
+                  public String getProfileBase64() { return base64; }
+                  public int getProfileHash() { return base64.hashCode(); }
+                  public String getProfileImage() { return base64; }
+              }
+          }
+          __END__
+          cat > src/BotService.java <<'__END__'
+          package com.my.bot;
+
+          import android.app.Notification;
+          import android.app.RemoteInput;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.service.notification.NotificationListenerService;
+          import android.service.notification.StatusBarNotification;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public class BotService extends NotificationListenerService {
+              private final ExecutorService worker = Executors.newSingleThreadExecutor();
+              private final Map<String, Notification.Action> rooms = new ConcurrentHashMap<>();
+
+              @Override
+              public void onNotificationPosted(StatusBarNotification sbn) {
+                  if (!"com.kakao.talk".equals(sbn.getPackageName())) return;
+                  if (!getSharedPreferences("bot", MODE_PRIVATE).getBoolean("on", false)) return;
+                  Notification n = sbn.getNotification();
+                  List<Notification.Action> actions = new ArrayList<>(new Notification.WearableExtender(n).getActions());
+                  if (n.actions != null) actions.addAll(Arrays.asList(n.actions));
+                  Notification.Action reply = null;
+                  for (Notification.Action a : actions)
+                      if (a.getRemoteInputs() != null && a.getRemoteInputs().length > 0) { reply = a; break; }
+                  if (reply == null) return;
+
+                  Bundle x = n.extras;
+                  CharSequence title = x.getCharSequence(Notification.EXTRA_TITLE);
+                  CharSequence text = x.getCharSequence(Notification.EXTRA_TEXT);
+                  CharSequence sub = x.getCharSequence(Notification.EXTRA_SUB_TEXT);
+                  if (title == null || text == null) return;
+                  String sender = title.toString();
+                  String room = sub != null ? sub.toString() : sender;
+                  rooms.put(room, reply);
+                  Bot.log("[" + room + "] " + sender + ": " + text);
+                  String photo = photo(n);
+                  Bot.sender = new Bot.Sender() {
+                      public void send(String r, String t) { BotService.this.send(r, t); }
+                      public boolean can(String r) { return rooms.containsKey(r); }
+                  };
+                  worker.execute(() -> {
+                      for (String name : Bot.names(this))
+                          if (Bot.isOn(this, name))
+                              Bot.run(this, name, room, text.toString(), sender, sub != null, Bot.sender, sbn.getPackageName(), photo);
+                  });
+              }
+
+              private String photo(Notification n) {
+                  try {
+                      if (n.getLargeIcon() == null) return "";
+                      android.graphics.drawable.Drawable d = n.getLargeIcon().loadDrawable(this);
+                      android.graphics.Bitmap bm = android.graphics.Bitmap.createBitmap(96, 96, android.graphics.Bitmap.Config.ARGB_8888);
+                      d.setBounds(0, 0, 96, 96);
+                      d.draw(new android.graphics.Canvas(bm));
+                      java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                      bm.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, o);
+                      return android.util.Base64.encodeToString(o.toByteArray(), android.util.Base64.NO_WRAP);
+                  } catch (Exception e) { return ""; }
+              }
+
+              private void send(String room, String text) {
+                  Notification.Action a = rooms.get(room);
+                  if (a == null) { Bot.log("답장할 수 없는 방: " + room); return; }
+                  Intent i = new Intent();
+                  Bundle b = new Bundle();
+                  for (RemoteInput r : a.getRemoteInputs()) b.putCharSequence(r.getResultKey(), text);
+                  RemoteInput.addResultsToIntent(a.getRemoteInputs(), i, b);
+                  try { a.actionIntent.send(this, 0, i); }
+                  catch (Exception e) { Bot.log("전송 실패: " + e.getMessage()); }
+              }
+          }
+          __END__
+          cat > src/MainActivity.java <<'__END__'
+          package com.my.bot;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.widget.*;
+          import java.util.List;
+
+          public class MainActivity extends Activity {
+              private EditText code;
+              private TextView log;
+              private Spinner spinner;
+              private Switch botOn;
+              private String current;
+              private SharedPreferences p;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  p = getSharedPreferences("bot", MODE_PRIVATE);
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(24, 24, 24, 24);
+
+                  Switch all = new Switch(this);
+                  all.setText("전체 켜기");
+                  all.setChecked(p.getBoolean("on", false));
+                  all.setOnCheckedChangeListener((v, b) -> p.edit().putBoolean("on", b).apply());
+                  root.addView(all);
+                  button(root, "알림 접근 권한 설정", () ->
+                      startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  spinner = new Spinner(this);
+                  bar.addView(spinner, new LinearLayout.LayoutParams(0, -2, 1));
+                  button(bar, "새 봇", this::create);
+                  button(bar, "삭제", this::confirmDelete);
+                  root.addView(bar);
+
+                  botOn = new Switch(this);
+                  botOn.setText("이 봇 켜기");
+                  botOn.setOnCheckedChangeListener((v, b) -> { if (current != null) Bot.setOn(this, current, b); });
+                  root.addView(botOn);
+
+                  code = new EditText(this);
+                  code.setTypeface(Typeface.MONOSPACE);
+                  code.setTextSize(12);
+                  code.setGravity(Gravity.TOP);
+                  code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  root.addView(code, new LinearLayout.LayoutParams(-1, 0, 3));
+
+                  button(root, "저장 + 컴파일", this::compile);
+                  button(root, "디버그 채팅방", () -> {
+                      compile();
+                      startActivity(new Intent(this, DebugActivity.class).putExtra("bot", current));
+                  });
+                  button(root, "로그 새로고침", this::refresh);
+
+                  log = new TextView(this);
+                  log.setTextIsSelectable(true);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(log);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 2));
+                  setContentView(root);
+
+                  spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                      public void onItemSelected(AdapterView<?> a, View v, int pos, long id) {
+                          String name = (String) a.getItemAtPosition(pos);
+                          if (!name.equals(current)) { keep(); open(name); }
+                      }
+                      public void onNothingSelected(AdapterView<?> a) { }
+                  });
+                  list(p.getString("current", ""));
+              }
+
+              private void list(String select) {
+                  List<String> names = Bot.names(this);
+                  if (!names.contains(select)) select = names.get(0);
+                  spinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
+                  spinner.setSelection(names.indexOf(select));
+                  open(select);
+              }
+
+              private void open(String name) {
+                  current = name;
+                  p.edit().putString("current", name).apply();
+                  code.setText(Bot.load(this, name));
+                  botOn.setChecked(Bot.isOn(this, name));
+              }
+
+              private void keep() {
+                  if (current != null) Bot.save(this, current, code.getText().toString());
+              }
+
+              private void compile() {
+                  keep();
+                  Bot.compile(this, current);
+                  refresh();
+              }
+
+              private void create() {
+                  EditText input = new EditText(this);
+                  input.setHint("봇 이름");
+                  new AlertDialog.Builder(this).setTitle("새 봇").setView(input)
+                      .setPositiveButton("만들기", (d, w) -> {
+                          String name = input.getText().toString().trim();
+                          if (name.isEmpty() || name.startsWith(".") || name.contains("/") || Bot.names(this).contains(name)) {
+                              Toast.makeText(this, "사용할 수 없는 이름이에요", Toast.LENGTH_SHORT).show();
+                              return;
+                          }
+                          keep();
+                          Bot.save(this, name, "function response(room, msg, sender, isGroupChat, replier) {\n}\n");
+                          list(name);
+                      }).setNegativeButton("취소", null).show();
+              }
+
+              private void confirmDelete() {
+                  new AlertDialog.Builder(this).setMessage("'" + current + "' 봇을 삭제할까요?")
+                      .setPositiveButton("삭제", (d, w) -> {
+                          Bot.delete(this, current);
+                          current = null;
+                          list("");
+                      }).setNegativeButton("취소", null).show();
+              }
+
+              private void button(LinearLayout root, String label, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(label);
+                  b.setOnClickListener(v -> action.run());
+                  root.addView(b);
+              }
+
+              private void refresh() { log.setText(Bot.LOG.toString()); }
+
+              @Override
+              protected void onPause() { super.onPause(); keep(); }
+
+              @Override
+              protected void onResume() { super.onResume(); refresh(); }
+          }
+          __END__
+          cat > src/DebugActivity.java <<'__END__'
+          package com.my.bot;
+
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.util.*;
+          import java.util.concurrent.*;
+
+          public class DebugActivity extends Activity {
+              private static final List<String[]> HISTORY = new ArrayList<>(); // {보낸이, 내용}
+              private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+              private static DebugActivity screen;
+              private LinearLayout list;
+              private ScrollView scroll;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  screen = this;
+                  LinearLayout root = column();
+                  root.setPadding(24, 24, 24, 24);
+
+                  EditText room = field(root, "방 이름", "디버그방");
+                  EditText sender = field(root, "보낸 사람", "아우라");
+                  CheckBox group = new CheckBox(this);
+                  group.setText("단체 채팅");
+                  group.setChecked(true);
+                  root.addView(group);
+                  Button clear = new Button(this);
+                  clear.setText("대화 지우기");
+                  clear.setOnClickListener(v -> { HISTORY.clear(); list.removeAllViews(); });
+                  root.addView(clear);
+
+                  list = column();
+                  scroll = new ScrollView(this);
+                  scroll.addView(list);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  LinearLayout bar = new LinearLayout(this);
+                  EditText input = new EditText(this);
+                  input.setHint("메시지");
+                  bar.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+                  Button send = new Button(this);
+                  send.setText("전송");
+                  bar.addView(send);
+                  root.addView(bar);
+                  send.setOnClickListener(v -> {
+                      String m = input.getText().toString();
+                      if (m.isEmpty()) return;
+                      input.setText("");
+                      String r = room.getText().toString(), s = sender.getText().toString();
+                      boolean g = group.isChecked();
+                      add(s, m);
+                      android.content.Context app = getApplicationContext();
+                      String bot = getIntent().getStringExtra("bot");
+                      WORKER.execute(() -> {
+                          Bot.Sender out = (to, text) -> post(to.equals(r) ? "봇" : "봇 → " + to, text);
+                          Bot.debug = out;
+                          Bot.lastError = null;
+                          Bot.run(app, bot, r, m, s, g, out, "com.kakao.talk", "");
+                          Bot.debug = null;
+                          if (Bot.lastError != null) post("오류", Bot.lastError);
+                      });
+                  });
+
+                  setContentView(root);
+                  for (String[] h : HISTORY) show(h);
+              }
+
+              private static void post(String who, String text) {
+                  new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> screen.add(who, text));
+              }
+
+              private void add(String who, String text) {
+                  String[] h = {who, text};
+                  HISTORY.add(h);
+                  show(h);
+              }
+
+              private void show(String[] h) {
+                  boolean bot = h[0].startsWith("봇") || h[0].equals("오류");
+                  TextView t = new TextView(this);
+                  t.setText(h[0] + "\n" + h[1]);
+                  t.setTextSize(15);
+                  t.setTextColor(0xff111111);
+                  t.setBackgroundColor(h[0].equals("오류") ? 0xffffcdd2 : bot ? 0xffffffff : 0xffffe500);
+                  t.setPadding(24, 16, 24, 16);
+                  t.setTextIsSelectable(true);
+                  LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, -2);
+                  p.gravity = bot ? Gravity.START : Gravity.END;
+                  p.setMargins(0, 8, 0, 8);
+                  list.addView(t, p);
+                  scroll.post(() -> scroll.fullScroll(ScrollView.FOCUS_DOWN));
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private EditText field(LinearLayout root, String hint, String value) {
+                  EditText e = new EditText(this);
+                  e.setHint(hint);
+                  e.setSingleLine();
+                  e.setText(value);
+                  root.addView(e);
+                  return e;
+              }
+          }
+          __END__
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: MyBot-apk, path: build/outputs/apk/debug/*.apk }
