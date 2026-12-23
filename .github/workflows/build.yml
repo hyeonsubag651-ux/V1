@@ -40,6 +40,7 @@ jobs:
                 </intent-filter>
               </activity>
               <activity android:name=".DebugActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
+              <activity android:name=".EditorActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
               <service android:name=".BotService" android:exported="true"
                   android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
                 <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
@@ -83,7 +84,8 @@ jobs:
                   if (LOG.length() > 4000) LOG.setLength(4000);
               }
 
-              private static final Map<String, ScriptableObject> SCOPES = new HashMap<>();
+              private static final Map<String, ScriptableObject> SCOPES = new java.util.concurrent.ConcurrentHashMap<>();
+              static boolean isLoaded(String name) { return SCOPES.containsKey(name); }
               private static final Map<String, Extras.Timers> TIMERS = new HashMap<>();
               private static final String DEFAULT = "function response(room, msg, sender, isGroupChat, replier) {\n  if (msg == \"핑\") replier.reply(\"퐁!\");\n}\n";
 
@@ -470,105 +472,125 @@ jobs:
           import android.app.AlertDialog;
           import android.content.Intent;
           import android.content.SharedPreferences;
-          import android.graphics.Typeface;
+          import android.database.Cursor;
+          import android.graphics.drawable.GradientDrawable;
+          import android.net.Uri;
           import android.os.Bundle;
-          import android.text.InputType;
+          import android.provider.OpenableColumns;
           import android.view.Gravity;
-          import android.view.View;
           import android.widget.*;
-          import java.util.List;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
 
           public class MainActivity extends Activity {
-              private EditText code;
-              private TextView log;
-              private Spinner spinner;
-              private Switch botOn;
-              private String current;
-              private SharedPreferences p;
+              private static final int TEAL = 0xff03dac5;
+              private LinearLayout cards;
+              private String expanded;
 
               @Override
               protected void onCreate(Bundle state) {
                   super.onCreate(state);
-                  p = getSharedPreferences("bot", MODE_PRIVATE);
-                  LinearLayout root = new LinearLayout(this);
-                  root.setOrientation(LinearLayout.VERTICAL);
-                  root.setPadding(24, 24, 24, 24);
+                  SharedPreferences p = getSharedPreferences("bot", MODE_PRIVATE);
+                  FrameLayout frame = new FrameLayout(this);
+                  frame.setBackgroundColor(0xff121212);
+                  LinearLayout root = column();
+                  root.setPadding(dp(10), dp(12), dp(10), 0);
+
+                  LinearLayout top = new LinearLayout(this);
+                  top.addView(text("메신저봇", 26), new LinearLayout.LayoutParams(0, -2, 1));
+                  TextView menu = text("⋮", 28);
+                  menu.setPadding(dp(20), 0, dp(12), 0);
+                  menu.setOnClickListener(v -> new AlertDialog.Builder(this)
+                      .setItems(new String[]{"알림 접근 권한 설정", "JS 파일 가져오기"}, (d, i) -> {
+                          if (i == 0) startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS"));
+                          else startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                              .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                              .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 1);
+                      }).show());
+                  top.addView(menu);
+                  root.addView(top);
 
                   Switch all = new Switch(this);
-                  all.setText("전체 켜기");
+                  all.setText("활성화");
+                  all.setPadding(dp(8), dp(16), dp(8), dp(16));
                   all.setChecked(p.getBoolean("on", false));
                   all.setOnCheckedChangeListener((v, b) -> p.edit().putBoolean("on", b).apply());
                   root.addView(all);
-                  button(root, "알림 접근 권한 설정", () ->
-                      startActivity(new Intent("android.settings.ACTION_NOTIFICATION_LISTENER_SETTINGS")));
 
-                  LinearLayout bar = new LinearLayout(this);
-                  spinner = new Spinner(this);
-                  bar.addView(spinner, new LinearLayout.LayoutParams(0, -2, 1));
-                  button(bar, "새 봇", this::create);
-                  button(bar, "삭제", this::confirmDelete);
-                  root.addView(bar);
-
-                  botOn = new Switch(this);
-                  botOn.setText("이 봇 켜기");
-                  botOn.setOnCheckedChangeListener((v, b) -> { if (current != null) Bot.setOn(this, current, b); });
-                  root.addView(botOn);
-
-                  code = new EditText(this);
-                  code.setTypeface(Typeface.MONOSPACE);
-                  code.setTextSize(12);
-                  code.setGravity(Gravity.TOP);
-                  code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
-                      | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
-                  root.addView(code, new LinearLayout.LayoutParams(-1, 0, 3));
-
-                  button(root, "저장 + 컴파일", this::compile);
-                  button(root, "디버그 채팅방", () -> {
-                      compile();
-                      startActivity(new Intent(this, DebugActivity.class).putExtra("bot", current));
-                  });
-                  button(root, "로그 새로고침", this::refresh);
-
-                  log = new TextView(this);
-                  log.setTextIsSelectable(true);
+                  cards = column();
+                  cards.setPadding(0, 0, 0, dp(90));
                   ScrollView scroll = new ScrollView(this);
-                  scroll.addView(log);
-                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 2));
-                  setContentView(root);
+                  scroll.addView(cards);
+                  root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
+                  frame.addView(root);
 
-                  spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-                      public void onItemSelected(AdapterView<?> a, View v, int pos, long id) {
-                          String name = (String) a.getItemAtPosition(pos);
-                          if (!name.equals(current)) { keep(); open(name); }
+                  TextView add = text("+", 32);
+                  add.setTextColor(0xff000000);
+                  add.setGravity(Gravity.CENTER);
+                  add.setBackground(round(TEAL, 32));
+                  add.setOnClickListener(v -> create());
+                  FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(60), dp(60), Gravity.BOTTOM | Gravity.END);
+                  fp.setMargins(0, 0, dp(18), dp(24));
+                  frame.addView(add, fp);
+                  setContentView(frame);
+              }
+
+              @Override
+              protected void onResume() { super.onResume(); render(); }
+
+              private void render() {
+                  cards.removeAllViews();
+                  for (String name : Bot.names(this)) {
+                      LinearLayout card = column();
+                      card.setBackground(round(0xff424242, 20));
+                      card.setPadding(dp(18), dp(10), dp(12), dp(10));
+                      LinearLayout row = new LinearLayout(this);
+                      row.setGravity(Gravity.CENTER_VERTICAL);
+                      row.addView(text(name, 20), new LinearLayout.LayoutParams(0, -2, 1));
+                      if (!Bot.isLoaded(name)) {
+                          TextView warn = text("⚠", 20);
+                          warn.setTextColor(0xffffa500);
+                          row.addView(warn);
                       }
-                      public void onNothingSelected(AdapterView<?> a) { }
-                  });
-                  list(p.getString("current", ""));
+                      Switch on = new Switch(this);
+                      on.setChecked(Bot.isOn(this, name));
+                      on.setOnCheckedChangeListener((v, b) -> Bot.setOn(this, name, b));
+                      row.addView(on);
+                      TextView arrow = text(name.equals(expanded) ? "  ︿" : "  ﹀", 20);
+                      arrow.setTextColor(TEAL);
+                      row.addView(arrow);
+                      row.setOnClickListener(v -> { expanded = name.equals(expanded) ? null : name; render(); });
+                      card.addView(row, new LinearLayout.LayoutParams(-1, dp(48)));
+                      if (name.equals(expanded)) {
+                          LinearLayout bar = new LinearLayout(this);
+                          action(bar, "↻\n컴파일", () -> compile(name));
+                          action(bar, "✎\n편집", () -> open(EditorActivity.class, name));
+                          action(bar, "💬\n디버그", () -> open(DebugActivity.class, name));
+                          action(bar, "≡\n로그", () -> new AlertDialog.Builder(this).setTitle("로그")
+                              .setMessage(Bot.LOG.toString()).setPositiveButton("닫기", null).show());
+                          action(bar, "🗑\n삭제", () -> new AlertDialog.Builder(this).setMessage("'" + name + "' 봇을 삭제할까요?")
+                              .setPositiveButton("삭제", (d, w) -> { Bot.delete(this, name); render(); })
+                              .setNegativeButton("취소", null).show());
+                          card.addView(bar);
+                      }
+                      LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+                      lp.setMargins(0, 0, 0, dp(10));
+                      cards.addView(card, lp);
+                  }
               }
 
-              private void list(String select) {
-                  List<String> names = Bot.names(this);
-                  if (!names.contains(select)) select = names.get(0);
-                  spinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, names));
-                  spinner.setSelection(names.indexOf(select));
-                  open(select);
+              private void open(Class<?> screen, String name) {
+                  startActivity(new Intent(this, screen).putExtra("bot", name));
               }
 
-              private void open(String name) {
-                  current = name;
-                  p.edit().putString("current", name).apply();
-                  code.setText(Bot.load(this, name));
-                  botOn.setChecked(Bot.isOn(this, name));
-              }
-
-              private void keep() {
-                  if (current != null) Bot.save(this, current, code.getText().toString());
-              }
-
-              private void compile() {
-                  keep();
-                  Bot.compile(this, current);
-                  refresh();
+              private void compile(String name) {
+                  new Thread(() -> {
+                      boolean ok = Bot.compile(this, name);
+                      runOnUiThread(() -> {
+                          Toast.makeText(this, ok ? "컴파일 성공" : Bot.lastError, Toast.LENGTH_LONG).show();
+                          render();
+                      });
+                  }).start();
               }
 
               private void create() {
@@ -581,35 +603,171 @@ jobs:
                               Toast.makeText(this, "사용할 수 없는 이름이에요", Toast.LENGTH_SHORT).show();
                               return;
                           }
-                          keep();
                           Bot.save(this, name, "function response(room, msg, sender, isGroupChat, replier) {\n}\n");
-                          list(name);
+                          render();
                       }).setNegativeButton("취소", null).show();
               }
 
-              private void confirmDelete() {
-                  new AlertDialog.Builder(this).setMessage("'" + current + "' 봇을 삭제할까요?")
-                      .setPositiveButton("삭제", (d, w) -> {
-                          Bot.delete(this, current);
-                          current = null;
-                          list("");
-                      }).setNegativeButton("취소", null).show();
+              @Override
+              protected void onActivityResult(int req, int result, Intent data) {
+                  if (req != 1 || result != RESULT_OK || data == null) return;
+                  if (data.getClipData() != null)
+                      for (int i = 0; i < data.getClipData().getItemCount(); i++) load(data.getClipData().getItemAt(i).getUri());
+                  else load(data.getData());
+                  render();
               }
 
-              private void button(LinearLayout root, String label, Runnable action) {
+              private void load(Uri uri) {
+                  try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+                       InputStream in = getContentResolver().openInputStream(uri)) {
+                      c.moveToFirst();
+                      String base = c.getString(0).replaceFirst("\\.js$", "").replace("/", "_");
+                      String name = base;
+                      for (int n = 2; Bot.names(this).contains(name); n++) name = base + "_" + n;
+                      ByteArrayOutputStream out = new ByteArrayOutputStream();
+                      byte[] buf = new byte[8192];
+                      for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                      Bot.save(this, name, new String(out.toByteArray(), StandardCharsets.UTF_8));
+                  } catch (Exception e) {
+                      Toast.makeText(this, "가져오기 실패: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                  }
+              }
+
+              private void action(LinearLayout bar, String label, Runnable run) {
+                  TextView t = text(label, 13);
+                  t.setTextColor(TEAL);
+                  t.setGravity(Gravity.CENTER);
+                  t.setPadding(0, dp(10), 0, dp(8));
+                  t.setOnClickListener(v -> run.run());
+                  bar.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
+              }
+
+              private TextView text(String s, int sp) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextSize(sp);
+                  t.setTextColor(0xffffffff);
+                  return t;
+              }
+
+              private LinearLayout column() {
+                  LinearLayout l = new LinearLayout(this);
+                  l.setOrientation(LinearLayout.VERTICAL);
+                  return l;
+              }
+
+              private GradientDrawable round(int color, int radius) {
+                  GradientDrawable g = new GradientDrawable();
+                  g.setColor(color);
+                  g.setCornerRadius(dp(radius));
+                  return g;
+              }
+
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+          }
+          __END__
+          cat > src/EditorActivity.java <<'__END__'
+          package com.my.bot;
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Paint;
+          import android.graphics.Typeface;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.widget.*;
+
+          public class EditorActivity extends Activity {
+              private String name;
+              private EditText code;
+
+              static class CodeView extends EditText {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  CodeView(Context c) { super(c); }
+
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      super.onDraw(canvas);
+                      if (getLayout() == null) return;
+                      paint.setTextSize(getTextSize() * 0.85f);
+                      paint.setColor(0xff1e1e1e);
+                      float x = getScrollX();
+                      canvas.drawRect(x, getScrollY(), x + getPaddingLeft() - 8, getScrollY() + getHeight(), paint);
+                      paint.setColor(0xff888888);
+                      int first = getLayout().getLineForVertical(getScrollY());
+                      int last = getLayout().getLineForVertical(getScrollY() + getHeight());
+                      for (int i = first; i <= last; i++)
+                          canvas.drawText(String.valueOf(i + 1), x + 6, getLineBounds(i, null), paint);
+                  }
+              }
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  name = getIntent().getStringExtra("bot");
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setBackgroundColor(0xff121212);
+
+                  LinearLayout top = new LinearLayout(this);
+                  top.setGravity(Gravity.CENTER_VERTICAL);
+                  TextView title = new TextView(this);
+                  title.setText("  " + name);
+                  title.setTextSize(18);
+                  title.setTextColor(0xffffffff);
+                  top.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+                  button(top, "저장·컴파일", () -> {
+                      save();
+                      new Thread(() -> {
+                          boolean ok = Bot.compile(this, name);
+                          runOnUiThread(() -> Toast.makeText(this, ok ? "컴파일 성공" : Bot.lastError, Toast.LENGTH_LONG).show());
+                      }).start();
+                  });
+                  root.addView(top);
+
+                  code = new CodeView(this);
+                  code.setTypeface(Typeface.MONOSPACE);
+                  code.setTextSize(13);
+                  code.setTextColor(0xffeeeeee);
+                  code.setBackgroundColor(0xff121212);
+                  code.setGravity(Gravity.TOP);
+                  code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                      | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                  code.setHorizontallyScrolling(true);
+                  code.setPadding((int) (44 * getResources().getDisplayMetrics().density), 8, 8, 8);
+                  code.setText(Bot.load(this, name));
+                  root.addView(code, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  LinearLayout keys = new LinearLayout(this);
+                  for (String k : new String[]{"→|", "=>", "<", ">", "{", "}", "(", ")", ";", "\"", "'", "=", "+", "[", "]"}) {
+                      button(keys, k, () -> {
+                          String s = k.equals("→|") ? "  " : k;
+                          int a = Math.max(0, code.getSelectionStart()), b = Math.max(0, code.getSelectionEnd());
+                          code.getText().replace(Math.min(a, b), Math.max(a, b), s);
+                      });
+                  }
+                  HorizontalScrollView bar = new HorizontalScrollView(this);
+                  bar.addView(keys);
+                  root.addView(bar);
+                  setContentView(root);
+              }
+
+              private void button(LinearLayout row, String label, Runnable run) {
                   Button b = new Button(this);
                   b.setText(label);
-                  b.setOnClickListener(v -> action.run());
-                  root.addView(b);
+                  b.setAllCaps(false);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setOnClickListener(v -> run.run());
+                  row.addView(b, new LinearLayout.LayoutParams(-2, -2));
               }
 
-              private void refresh() { log.setText(Bot.LOG.toString()); }
+              private void save() { Bot.save(this, name, code.getText().toString()); }
 
               @Override
-              protected void onPause() { super.onPause(); keep(); }
-
-              @Override
-              protected void onResume() { super.onResume(); refresh(); }
+              protected void onPause() { super.onPause(); save(); }
           }
           __END__
           cat > src/DebugActivity.java <<'__END__'
